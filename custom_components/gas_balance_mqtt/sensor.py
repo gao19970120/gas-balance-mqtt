@@ -15,6 +15,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.components import mqtt
+from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
@@ -593,6 +594,25 @@ class GasBalanceSensor(RestoreEntity, SensorEntity):
         self._replace_cost_range(allocation_dates, total_gas_cost)
         return True
 
+    @callback
+    def _refresh_tier_period(self, now):
+        config = self._year_step_config
+        start, end = _resolve_tier_period(
+            config["tier_cycle_start_md"], config["tier_cycle_end_md"], now.date()
+        )
+        dates = {
+            "current_year_step_start_date": start.strftime("%Y.%m.%d"),
+            "current_year_step_end_date": end.strftime("%Y.%m.%d"),
+        }
+        if all(config[key] == value for key, value in dates.items()):
+            return
+        config.update(dates)
+        self._attributes.update(dates)
+        self._calculate_yearly_usage()
+        self._calculate_natural_month_data()
+        self._calculate_yearly_usage()
+        self.async_write_ha_state()
+
     def _calculate_yearly_usage(self):
         """Calculate yearly accumulated gas usage."""
         try:
@@ -803,6 +823,11 @@ class GasBalanceSensor(RestoreEntity, SensorEntity):
         # Schedule an update to ensure migration is persisted
         self.async_schedule_update_ha_state(True)
 
+        self.async_on_remove(async_track_time_change(
+            self.hass, self._refresh_tier_period, hour=0, minute=0, second=0
+        ))
+        self._refresh_tier_period(dt_util.now())
+
         @callback
         def message_received(message):
             """Handle new MQTT messages for balance."""
@@ -829,13 +854,14 @@ class GasBalanceSensor(RestoreEntity, SensorEntity):
                     _LOGGER.error("Invalid balance value: %s", new_count_money_str)
                     return
 
+                now = dt_util.now()
+                self._refresh_tier_period(now)
+
                 # Check if data changed
                 if self._state is not None and str(current_balance) == str(self._state):
                     # Data didn't change, do nothing
                     return
 
-                now = dt_util.now()
-                
                 # --- Daily Cost Calculation Logic ---
                 # The remote balance only changes in whole usage units. A single
                 # balance change may therefore represent several calendar days.
